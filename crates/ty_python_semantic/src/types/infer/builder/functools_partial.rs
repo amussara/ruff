@@ -1,10 +1,9 @@
 use ruff_python_ast as ast;
 
 use super::TypeInferenceBuilder;
-use crate::Db;
 use crate::types::Type;
 use crate::types::diagnostic::{INVALID_ARGUMENT_TYPE, TOO_MANY_POSITIONAL_ARGUMENTS};
-use crate::types::signatures::{Parameter, Signature};
+use crate::types::signatures::Signature;
 
 /// `functools.partial` error checking.
 impl<'db> TypeInferenceBuilder<'db, '_> {
@@ -94,10 +93,9 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
 
         // Check if any overload accepts all bound arguments. If at least one
         // overload matches, we don't emit diagnostics.
-        let any_overload_matches = specialized.iter().any(|signature| {
-            let params = signature.parameters().as_slice();
-            bound_args_match_params(db, params, bound_positional, bound_keywords)
-        });
+        let any_overload_matches = specialized
+            .iter()
+            .any(|signature| signature.bound_args_match(db, bound_positional, bound_keywords));
 
         if any_overload_matches {
             return;
@@ -173,7 +171,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
 
         // Check for excess positional arguments (only if the function has no
         // variadic `*args` parameter to absorb them).
-        let has_variadic = params.iter().any(Parameter::is_variadic);
+        let has_variadic = params.iter().any(|param| param.is_variadic());
         let expected_positional_count = params.iter().filter(|p| p.is_positional()).count();
         if !has_variadic && bound_positional.len() > expected_positional_count {
             let first_excess_index = expected_positional_count;
@@ -190,46 +188,4 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             }
         }
     }
-}
-
-/// Returns `true` if all bound arguments are assignable to their corresponding
-/// parameter types.
-fn bound_args_match_params<'db>(
-    db: &'db dyn Db,
-    params: &[Parameter<'db>],
-    bound_positional: &[Type<'db>],
-    bound_keywords: &[(&str, Type<'db>)],
-) -> bool {
-    let has_variadic = params.iter().any(Parameter::is_variadic);
-    let expected_positional_count = params.iter().filter(|p| p.is_positional()).count();
-
-    if !has_variadic && bound_positional.len() > expected_positional_count {
-        return false;
-    }
-
-    let mut positional_consumed = 0usize;
-    for param in params {
-        if param.is_positional() && positional_consumed < bound_positional.len() {
-            let arg_ty = bound_positional[positional_consumed];
-            let param_ty = param.annotated_type();
-            if !arg_ty.is_assignable_to(db, param_ty) {
-                return false;
-            }
-            positional_consumed += 1;
-        }
-    }
-
-    for &(kw_name, arg_ty) in bound_keywords {
-        if let Some(param) = params
-            .iter()
-            .find(|p| !p.is_positional_only() && p.name().is_some_and(|n| n.as_str() == kw_name))
-        {
-            let param_ty = param.annotated_type();
-            if !arg_ty.is_assignable_to(db, param_ty) {
-                return false;
-            }
-        }
-    }
-
-    true
 }

@@ -1719,6 +1719,48 @@ impl<'db> Signature<'db> {
         Self { definition, ..self }
     }
 
+    /// Returns `true` if all bound arguments are assignable to their corresponding
+    /// parameter types in this signature.
+    pub(crate) fn bound_args_match(
+        &self,
+        db: &'db dyn Db,
+        bound_positional: &[Type<'db>],
+        bound_keywords: &[(&str, Type<'db>)],
+    ) -> bool {
+        let params = self.parameters().as_slice();
+        let has_variadic = params.iter().any(Parameter::is_variadic);
+        let expected_positional_count = params.iter().filter(|p| p.is_positional()).count();
+
+        if !has_variadic && bound_positional.len() > expected_positional_count {
+            return false;
+        }
+
+        let mut positional_consumed = 0usize;
+        for param in params {
+            if param.is_positional() && positional_consumed < bound_positional.len() {
+                let arg_ty = bound_positional[positional_consumed];
+                let param_ty = param.annotated_type();
+                if !arg_ty.is_assignable_to(db, param_ty) {
+                    return false;
+                }
+                positional_consumed += 1;
+            }
+        }
+
+        for &(kw_name, arg_ty) in bound_keywords {
+            if let Some(param) = params.iter().find(|p| {
+                !p.is_positional_only() && p.name().is_some_and(|n| n.as_str() == kw_name)
+            }) {
+                let param_ty = param.annotated_type();
+                if !arg_ty.is_assignable_to(db, param_ty) {
+                    return false;
+                }
+            }
+        }
+
+        true
+    }
+
     /// Specialize a generic signature by inferring type variables from bound arguments.
     ///
     /// Returns the specialized signature (with all parameters intact) or a clone

@@ -1657,20 +1657,42 @@ impl<'db> Bindings<'db> {
                                 continue;
                             }
 
-                            // Specialize each overload (inferring type variables from bound args)
-                            // and remove bound params from the specialized signatures.
-                            let new_overloads: Vec<_> =
-                                overloads
+                            // Specialize each overload (inferring type variables from bound args).
+                            let specialized_overloads: Vec<_> = overloads
+                                .iter()
+                                .map(|sig| {
+                                    sig.specialize_from_bound_args(
+                                        db,
+                                        &bound_positional,
+                                        &bound_keywords,
+                                    )
+                                })
+                                .collect();
+
+                            // Keep only overloads compatible with the bound arguments.
+                            // If no overload is compatible, preserve the previous behavior and
+                            // keep all overloads to avoid cascading type degradation.
+                            let mut new_overloads: Vec<_> = specialized_overloads
+                                .iter()
+                                .filter(|sig| {
+                                    sig.bound_args_match(db, &bound_positional, &bound_keywords)
+                                })
+                                .map(|sig| {
+                                    sig.remove_bound_params(db, &bound_positional, &bound_keywords)
+                                })
+                                .collect();
+                            if new_overloads.is_empty() {
+                                new_overloads = specialized_overloads
                                     .iter()
                                     .map(|sig| {
-                                        sig.specialize_from_bound_args(
+                                        sig.remove_bound_params(
                                             db,
                                             &bound_positional,
                                             &bound_keywords,
                                         )
-                                        .remove_bound_params(db, &bound_positional, &bound_keywords)
                                     })
                                     .collect();
+                            }
 
                             let new_callable_sig = CallableSignature::from_overloads(new_overloads);
                             let callable =

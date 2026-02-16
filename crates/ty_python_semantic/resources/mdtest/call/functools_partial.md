@@ -255,7 +255,7 @@ def f(a: int | str) -> int | str:
     return a
 
 p = partial(f, 1)
-reveal_type(p)  # revealed: partial[Overload[() -> int, () -> str]]
+reveal_type(p)  # revealed: partial[() -> int]
 ```
 
 ## Overloaded functions with remaining params
@@ -272,7 +272,7 @@ def g(a: int | str, b: str) -> int | str:
     return a
 
 p = partial(g, 1)
-reveal_type(p)  # revealed: partial[Overload[(b: str) -> int, (b: str) -> str]]
+reveal_type(p)  # revealed: partial[(b: str) -> int]
 ```
 
 ## Starred args with fixed-length tuple
@@ -554,7 +554,7 @@ def f(a: int | str) -> int | str:
 
 # "hello" matches the second overload (str -> str), so no error.
 p = partial(f, "hello")
-reveal_type(p)  # revealed: partial[Overload[() -> int, () -> str]]
+reveal_type(p)  # revealed: partial[() -> str]
 ```
 
 ## Overriding keyword-bound args at call time
@@ -616,6 +616,27 @@ takes_wrong_callable(p)  # error: [invalid-argument-type]
 
 def returns_partial() -> partial[bool]:
     return p  # OK -- partial[(b: str) -> bool] is assignable to partial[bool]
+```
+
+## Ambiguous binding preserves overload
+
+```py
+from functools import partial
+from typing import overload
+
+@overload
+def f(a: int) -> int: ...
+@overload
+def f(a: str) -> str: ...
+def f(a: int | str) -> int | str:
+    return a
+
+def make_partial(x):
+    p = partial(f, x)
+    reveal_type(p)  # revealed: partial[Overload[() -> int, () -> str]]
+    return p
+
+p = make_partial(1)
 ```
 
 ## Assignability to protocol

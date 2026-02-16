@@ -7745,13 +7745,13 @@ impl<'db> KnownInstanceType<'db> {
     fn instance_fallback(self, db: &'db dyn Db) -> Type<'db> {
         match self {
             Self::FunctoolsPartial(callable) => {
-                // Return `partial[T]` where T is the return type of the wrapped callable.
-                let return_ty = callable
-                    .signatures(db)
-                    .overloads
-                    .first()
-                    .map(|sig| sig.return_ty)
-                    .unwrap_or_else(Type::unknown);
+                // Return `partial[T]` where T is the union of wrapped callable overload returns.
+                let overloads = &callable.signatures(db).overloads;
+                let return_ty = if overloads.is_empty() {
+                    Type::unknown()
+                } else {
+                    UnionType::from_elements(db, overloads.iter().map(|sig| sig.return_ty))
+                };
                 KnownClass::FunctoolsPartial.to_specialized_instance(db, &[return_ty])
             }
             _ => self.class(db).to_instance(db),
