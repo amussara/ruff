@@ -1589,8 +1589,8 @@ impl<'db> Bindings<'db> {
                         }
 
                         Some(KnownClass::FunctoolsPartial) => {
-                            // partial.__new__(cls, func, /, *args, **kwargs)
-                            // After bind_self strips cls: 0=func, 1=*args, 2=**kwargs
+                            // `partial(...)` receives the wrapped callable as its first explicit
+                            // argument (after constructor receiver handling).
                             let func_ty = match overload.parameter_types() {
                                 [Some(func_ty), ..] => *func_ty,
                                 _ => continue,
@@ -1599,99 +1599,98 @@ impl<'db> Bindings<'db> {
                             let Some(callable) = func_ty.try_upcast_to_callable(db) else {
                                 continue;
                             };
+                            // If the callable type is ambiguous, fall back to the default
+                            // constructor-return behavior.
                             let Some(callable) = callable.exactly_one() else {
                                 continue;
                             };
-                            let overloads = &callable.signatures(db).overloads;
+                            let bound_call_arguments = argument_types.start_from(1);
 
-                            // Collect bound positional args from the *args parameter (index 1).
-                            // Variadic arguments (starred) with fixed-length tuple types are
-                            // unpacked; variable-length tuples cause a bail-out.
-                            let mut bound_positional: Vec<Type<'db>> = Vec::new();
-                            let mut bail = false;
-                            for (arg, ty) in overload.arguments_for_parameter(argument_types, 1) {
-                                match arg {
-                                    Argument::Variadic => {
-                                        if let Type::NominalInstance(nominal) = ty
-                                            && let Some(tuple_spec) = nominal.tuple_spec(db)
-                                            && let Some(fixed) = tuple_spec.as_fixed_length()
-                                        {
-                                            bound_positional
-                                                .extend(fixed.all_elements().iter().copied());
-                                        } else {
-                                            bail = true;
-                                            break;
-                                        }
-                                    }
-                                    _ => bound_positional.push(ty),
+                            // Fallback to the default constructor-return behavior if we can't
+                            // normalize variadic arguments for partial-application analysis.
+                            if bound_call_arguments.iter().any(|(argument, argument_ty)| {
+                                let argument_ty = argument_ty.unwrap_or_else(Type::unknown);
+                                match argument {
+                                    Argument::Variadic => !matches!(
+                                        argument_ty
+                                            .as_nominal_instance()
+                                            .and_then(|nominal| nominal.tuple_spec(db)),
+                                        Some(spec) if spec.as_fixed_length().is_some()
+                                    ),
+                                    Argument::Keywords => argument_ty.as_typed_dict().is_none(),
+                                    Argument::Positional
+                                    | Argument::Synthetic
+                                    | Argument::Keyword(_) => false,
                                 }
-                            }
-                            if bail {
+                            }) {
                                 continue;
                             }
 
-                            // Collect bound keyword args from the **kwargs parameter (index 2).
-                            // Keywords splats with TypedDict types are unpacked; other splats
-                            // cause a bail-out.
-                            let mut bound_keywords: Vec<(&str, Type<'db>)> = Vec::new();
-                            for (arg, ty) in overload.arguments_for_parameter(argument_types, 2) {
-                                match arg {
-                                    Argument::Keyword(name) => {
-                                        bound_keywords.push((name, ty));
-                                    }
-                                    Argument::Keywords => {
-                                        if let Some(typed_dict) = ty.as_typed_dict() {
-                                            for (name, field) in typed_dict.items(db) {
-                                                bound_keywords
-                                                    .push((name.as_str(), field.declared_ty));
-                                            }
-                                        } else {
-                                            bail = true;
-                                            break;
-                                        }
-                                    }
-                                    _ => {}
+                            // Reuse call-binding machinery to resolve which wrapped overloads are
+                            // compatible with bound arguments and to surface binding diagnostics.
+                            let mut partial_bindings = match Bindings::from(
+                                CallableBinding::from_overloads(
+                                    Type::Callable(callable),
+                                    callable.signatures(db).overloads.iter().cloned(),
+                                ),
+                            )
+                            .match_parameters(db, &bound_call_arguments)
+                            .check_types(db, &bound_call_arguments, TypeContext::default(), &[])
+                            {
+                                Ok(bindings) => bindings,
+                                Err(CallError(_, bindings)) => *bindings,
+                            };
+                            if let Some(partial_binding) = partial_bindings.elements.get_mut(0) {
+                                for overload in &mut partial_binding.overloads {
+                                    overload.retain_partial_application_errors();
                                 }
                             }
-                            if bail {
-                                continue;
+                            let partial_binding = partial_bindings
+                                .single_element()
+                                .expect("partial helper call should contain a single binding");
+
+                            let selected_overload_indexes = match partial_binding
+                                .matching_overload_index()
+                            {
+                                MatchingOverloadIndex::Single(index) => vec![index],
+                                MatchingOverloadIndex::Multiple(indexes) => indexes,
+                                MatchingOverloadIndex::None => {
+                                    let source_errors =
+                                        if let [single_overload] = partial_binding.overloads() {
+                                            &single_overload.errors
+                                        } else {
+                                            let index = partial_binding
+                                                .matching_overload_before_type_checking
+                                                .unwrap_or(0);
+                                            &partial_binding.overloads()[index].errors
+                                        };
+                                    for error in source_errors {
+                                        if error.is_reportable_for_partial_application() {
+                                            overload.errors.push(
+                                                error
+                                                    .clone()
+                                                    .maybe_apply_argument_index_offset(Some(1)),
+                                            );
+                                        }
+                                    }
+                                    (0..partial_binding.overloads().len()).collect()
+                                }
+                            };
+
+                            let mut new_overloads =
+                                Vec::with_capacity(selected_overload_indexes.len());
+                            for index in selected_overload_indexes {
+                                let Some(bound_overload) = partial_binding.overloads().get(index)
+                                else {
+                                    continue;
+                                };
+                                new_overloads.push(
+                                    bound_overload
+                                        .partially_applied_signature(db, &bound_call_arguments),
+                                );
                             }
-
-                            // Specialize each overload (inferring type variables from bound args).
-                            let specialized_overloads: Vec<_> = overloads
-                                .iter()
-                                .map(|sig| {
-                                    sig.specialize_from_bound_args(
-                                        db,
-                                        &bound_positional,
-                                        &bound_keywords,
-                                    )
-                                })
-                                .collect();
-
-                            // Keep only overloads compatible with the bound arguments.
-                            // If no overload is compatible, preserve the previous behavior and
-                            // keep all overloads to avoid cascading type degradation.
-                            let mut new_overloads: Vec<_> = specialized_overloads
-                                .iter()
-                                .filter(|sig| {
-                                    sig.bound_args_match(db, &bound_positional, &bound_keywords)
-                                })
-                                .map(|sig| {
-                                    sig.remove_bound_params(db, &bound_positional, &bound_keywords)
-                                })
-                                .collect();
                             if new_overloads.is_empty() {
-                                new_overloads = specialized_overloads
-                                    .iter()
-                                    .map(|sig| {
-                                        sig.remove_bound_params(
-                                            db,
-                                            &bound_positional,
-                                            &bound_keywords,
-                                        )
-                                    })
-                                    .collect();
+                                continue;
                             }
 
                             let new_callable_sig = CallableSignature::from_overloads(new_overloads);
@@ -4193,6 +4192,102 @@ impl<'db> Binding<'db> {
         &self.parameter_tys
     }
 
+    /// Keep only call binding errors that should affect `functools.partial(...)` construction.
+    fn retain_partial_application_errors(&mut self) {
+        self.errors
+            .retain(BindingError::is_relevant_for_partial_application);
+    }
+
+    /// Returns the callable signature produced by partially applying this bound overload.
+    fn partially_applied_signature(
+        &self,
+        db: &'db dyn Db,
+        arguments: &CallArguments<'_, 'db>,
+    ) -> Signature<'db> {
+        let signature = self.specialization.map_or_else(
+            || self.signature.clone(),
+            |specialization| {
+                if let Some(generic_context) = self.signature.generic_context {
+                    // `partial(...)` creates a reusable callable, so avoid freezing typevars to
+                    // one specific literal value from bound arguments.
+                    let promoted = generic_context.specialize_recursive(
+                        db,
+                        generic_context.variables(db).map(|typevar| {
+                            Some(
+                                specialization
+                                    .get(db, typevar)
+                                    .unwrap_or(Type::TypeVar(typevar))
+                                    .promote_literals(db, TypeContext::default()),
+                            )
+                        }),
+                    );
+                    self.signature.apply_specialization(db, promoted)
+                } else {
+                    self.signature.apply_specialization(db, specialization)
+                }
+            },
+        );
+
+        let parameters = signature.parameters().as_slice();
+        let return_ty = signature.return_ty;
+        let mut remove_positionally_bound = vec![false; parameters.len()];
+        let mut keyword_defaults = vec![None; parameters.len()];
+
+        for ((argument, argument_ty), argument_matches) in
+            arguments.iter().zip(&self.argument_matches)
+        {
+            match argument {
+                Argument::Positional | Argument::Synthetic | Argument::Variadic => {
+                    for (parameter_index, _) in argument_matches.iter() {
+                        let parameter = &parameters[parameter_index];
+                        if parameter.is_positional()
+                            && !parameter.is_variadic()
+                            && !parameter.is_keyword_variadic()
+                        {
+                            remove_positionally_bound[parameter_index] = true;
+                        }
+                    }
+                }
+                Argument::Keyword(_) | Argument::Keywords => {
+                    for (parameter_index, matched_ty) in argument_matches.iter() {
+                        if remove_positionally_bound[parameter_index] {
+                            continue;
+                        }
+
+                        let parameter = &parameters[parameter_index];
+                        if parameter.is_positional_only()
+                            || parameter.is_variadic()
+                            || parameter.is_keyword_variadic()
+                        {
+                            continue;
+                        }
+
+                        keyword_defaults[parameter_index] = Some(
+                            matched_ty.unwrap_or_else(|| argument_ty.unwrap_or_else(Type::unknown)),
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut remaining = Vec::with_capacity(parameters.len());
+        for (index, parameter) in parameters.iter().enumerate() {
+            if remove_positionally_bound[index] {
+                continue;
+            }
+
+            let parameter = keyword_defaults[index].map_or_else(
+                || parameter.clone(),
+                |default_ty| parameter.clone().with_default_type(default_ty),
+            );
+            remaining.push(parameter);
+        }
+
+        signature
+            .with_parameters(Parameters::new(db, remaining))
+            .with_return_type(return_ty)
+    }
+
     /// Returns the bound type for the specified parameter, or `None` if no argument was matched to
     /// that parameter.
     ///
@@ -4592,6 +4687,36 @@ pub(crate) enum BindingError<'db> {
 }
 
 impl BindingError<'_> {
+    /// Returns whether this error should be used to filter incompatible wrapped overloads when
+    /// constructing `functools.partial(...)`.
+    fn is_relevant_for_partial_application(&self) -> bool {
+        matches!(
+            self,
+            Self::InvalidArgumentType { .. }
+                | Self::InvalidKeyType { .. }
+                | Self::UnknownArgument { .. }
+                | Self::PositionalOnlyParameterAsKwarg { .. }
+                | Self::TooManyPositionalArguments { .. }
+                | Self::ParameterAlreadyAssigned { .. }
+                | Self::SpecializationError { .. }
+        )
+    }
+
+    /// Returns whether this error should be reported at `partial(...)` construction time.
+    ///
+    /// Some call-shape errors are deferred by runtime `functools.partial` until the partial is
+    /// invoked (for example, positional-only parameters passed by keyword). We still keep those
+    /// errors for overload filtering, but avoid reporting them during construction.
+    fn is_reportable_for_partial_application(&self) -> bool {
+        matches!(
+            self,
+            Self::InvalidArgumentType { .. }
+                | Self::InvalidKeyType { .. }
+                | Self::TooManyPositionalArguments { .. }
+                | Self::SpecializationError { .. }
+        )
+    }
+
     pub(crate) fn maybe_apply_argument_index_offset(mut self, offset: Option<usize>) -> Self {
         if let Some(offset) = offset {
             self.apply_argument_index_offset(offset);

@@ -258,6 +258,20 @@ p = partial(f, 1)
 reveal_type(p)  # revealed: partial[() -> int]
 ```
 
+## Overloaded stdlib callable narrowed by bound args
+
+`partial(reduce, operator.mul)` should keep the narrowed return type from the bound reducer:
+
+```py
+from functools import partial, reduce
+import operator
+
+prod = partial(reduce, operator.mul)
+shape: list[int] = [1, 2, 3]
+
+reveal_type(prod(shape))  # revealed: int
+```
+
 ## Overloaded functions with remaining params
 
 ```py
@@ -272,7 +286,7 @@ def g(a: int | str, b: str) -> int | str:
     return a
 
 p = partial(g, 1)
-reveal_type(p)  # revealed: partial[(b: str) -> int]
+reveal_type(p)  # revealed: partial[Overload[(b: str) -> int, (b: str) -> str]]
 ```
 
 ## Starred args with fixed-length tuple
